@@ -1,10 +1,9 @@
+using JimmysUnityUtilities;
 using NSMB.Replay;
 using NSMB.UI.Translation;
-using NSMB.Utilities;
 using NSMB.Utilities.Extensions;
 using SFB;
 using System;
-using System.Collections;
 using System.IO;
 using TMPro;
 using Unity.Profiling;
@@ -24,8 +23,8 @@ namespace NSMB.UI.MainMenu.Submenus.Replays {
 
         //---Properties
         public BinaryReplayFile ReplayFile { get; private set; }
-        public bool IsTemporary => ReplayFile.FilePath.StartsWith(Path.Combine(ReplayListManager.ReplayDirectory, "temp"));
-        public bool IsFavorited => ReplayFile.FilePath.StartsWith(Path.Combine(ReplayListManager.ReplayDirectory, "favorite"));
+        public bool IsTemporary => string.IsNullOrEmpty(ReplayFile.FilePath) || FileInFolder(ReplayListManager.TempDirectory, ReplayFile.FilePath);
+        public bool IsFavorited => !string.IsNullOrEmpty(ReplayFile.FilePath) && FileInFolder(ReplayListManager.FavoriteDirectory, ReplayFile.FilePath);
         private bool Selected => manager.Selected == this;
         public bool IsOpen { get; private set; }
 
@@ -39,7 +38,7 @@ namespace NSMB.UI.MainMenu.Submenus.Replays {
         [SerializeField] private RectTransform dropDownRectTransform;
         [SerializeField] private Color criticalColor, warningColor, favoriteColor;
         [SerializeField] private CanvasGroup canvasGroup;
-        [SerializeField] public Button button;
+        [SerializeField] public Button button, exportButton;
         [SerializeField] private Button[] compatibleButtons;
 
         //---Private Variables
@@ -94,6 +93,7 @@ namespace NSMB.UI.MainMenu.Submenus.Replays {
             IsOpen = false;
         }
 
+        [Preserve]
         public void OnClick() {
             manager.Select(this, true);
         }
@@ -138,21 +138,19 @@ namespace NSMB.UI.MainMenu.Submenus.Replays {
         }
         */
 
+        [Preserve]
         public void OnFavoriteClicked() {
-            string destination = ReplayListManager.ReplayDirectory;
-            string path = ReplayFile.FilePath[destination.Length..];
-            int nextSlash = path.IndexOf(Path.DirectorySeparatorChar, 1);
-            if (nextSlash != -1) {
-                path = path[(nextSlash + 1)..];
-            }
-
+            string newFolder;
             if (IsTemporary || IsFavorited) {
                 // Save / Unfavorite
-                destination = Path.Combine(destination, "saved", path);
+                newFolder = ReplayListManager.SavedDirectory;
             } else {
                 // Favorite
-                destination = Path.Combine(destination, "favorite", path);
+                newFolder = ReplayListManager.FavoriteDirectory;
             }
+
+            string filename = Path.GetFileName(ReplayFile.FilePath);
+            string destination = Path.Combine(newFolder, filename);
 
             File.Move(ReplayFile.FilePath, destination);
             ReplayFile.FilePath = destination;
@@ -160,45 +158,75 @@ namespace NSMB.UI.MainMenu.Submenus.Replays {
             canvas.PlayConfirmSound();
         }
 
+        [Preserve]
         public void OnWatchClick() {
             ActiveReplayManager.Instance.StartReplayPlayback(ReplayFile);
         }
 
+        [Preserve]
         public void OnRenameClick() {
             manager.StartRename(this);
         }
 
+        [Preserve]
         public void OnExportClick() {
-            if (!Share.IsPlatformSupported) {
-                Debug.LogWarning("Share: platform not supported");
-                return;
+#if UNITY_WEBGL && !UNITY_EDITOR
+            static void FileDownloadedCallback() {
+                // Cool... I don't care.
             }
 
             if (ReplayFile.LoadAllIfNeeded() == ReplayParseResult.Success) {
-                // Write replay file into persistentDataPath
-                string filePath = Path.Combine(Application.persistentDataPath, ReplayFile.Header.GetDisplayName() + ".mvlreplay");
+                using MemoryStream stream = new((int) ReplayFile.FileSize);
+                long replaySize = ReplayFile.WriteToStream(stream);
+                DownloadFile(name, nameof(FileDownloadedCallback), $"{ReplayFile.Header.GetDisplayName()}.{ReplayListManager.ReplayFileExtension}", stream.ToArray(), (int) replaySize);
+            }
+#else
+            if (Share.IsPlatformSupported) {
+                if (ReplayFile.LoadAllIfNeeded() == ReplayParseResult.Success) {
+                    // Write replay file into persistentDataPath
+                    string filePath = Path.Combine(Application.persistentDataPath, ReplayFile.Header.GetDisplayName() + ".mvlreplay");
 
-                using (FileStream stream = new(filePath, FileMode.Create, FileAccess.Write)) {
-                    ReplayFile.WriteToStream(stream);
+                    using (FileStream stream = new(filePath, FileMode.Create, FileAccess.Write)) {
+                        ReplayFile.WriteToStream(stream);
+                    }
+
+                    // Build the share items list
+                    var items = new List<string> {
+                        "Check out this replay!",
+                        filePath
+                    };
+
+                    // Open the share sheet
+                    Share.Items(items, success => {
+                        Debug.Log($"Share: {(success ? "share sheet opened" : "failed to open share sheet")}");
+                    });
                 }
+            } else {
+                string validDisplayName = ReplayFile.Header.GetDisplayName().ReplaceAny(Path.GetInvalidFileNameChars(), '-');
 
-                // Build the share items list
-                var items = new List<string> {
-            "Check out this replay!",
-            filePath
-        };
+                TranslationManager tm = GlobalController.Instance.translationManager;
+                StandaloneFileBrowser.SaveFilePanelAsync(tm.GetTranslation("ui.extras.replays.actions.export.prompt"), null, validDisplayName, ReplayListManager.ReplayFileExtension, (file) => {
+                    if (string.IsNullOrWhiteSpace(file)) {
+                        return;
+                    }
 
-                // Open the share sheet
-                Share.Items(items, success => {
-                    Debug.Log($"Share: {(success ? "share sheet opened" : "failed to open share sheet")}");
+                    if (!string.IsNullOrEmpty(ReplayFile.FilePath) && File.Exists(ReplayFile.FilePath)) {
+                        // File exists on the hard drive, just copy to the destination.
+                        File.Copy(ReplayFile.FilePath, file);
+                    } else if (ReplayFile.Header.IsCompatible && ReplayFile.LoadAllIfNeeded() == ReplayParseResult.Success) {
+                        // Write using export stream
+                        using FileStream stream = new(file, FileMode.OpenOrCreate);
+                        ReplayFile.WriteToStream(stream);
+                    } else {
+                        // Incompatible and doesn't exist on drive anymore, nothing we can really do.
+                        canvas.PlaySound(SoundEffect.UI_Error);
+                    }
                 });
             }
-        }
-        [Preserve]        
-        private void FileDownloadedCallback() {
-
+#endif
         }
 
+        [Preserve]
         public void OnDeleteClick() {
             manager.StartDeletion(this);
         }
@@ -222,13 +250,15 @@ namespace NSMB.UI.MainMenu.Submenus.Replays {
             dateText.SetHorizontalAlignmentIfDifferent(rtl ? HorizontalAlignmentOptions.Right : HorizontalAlignmentOptions.Left);
             nameText.SetHorizontalAlignmentIfDifferent(rtl ? HorizontalAlignmentOptions.Right : HorizontalAlignmentOptions.Left);
 
+            foreach (var button in compatibleButtons) {
+                button.interactable = header.IsCompatible;
+            }
+            exportButton.interactable = header.IsCompatible || (!string.IsNullOrEmpty(ReplayFile.FilePath) && File.Exists(ReplayFile.FilePath));
+
             string finalWarningText;
             if (!header.IsCompatible) {
                 finalWarningText = tm.GetTranslationWithReplacements("ui.extras.replays.incompatible", "version", header.Version.ToStringIgnoreHotfix() + ".X");
                 warningText.color = criticalColor;
-                foreach (var button in compatibleButtons) {
-                    button.interactable = false;
-                }
             } else if (IsTemporary) {
                 /*
                 int? deletion = manager.GetReplaysUntilDeletion(this);
@@ -273,6 +303,11 @@ namespace NSMB.UI.MainMenu.Submenus.Replays {
 
         private void OnLanguageChanged(TranslationManager tm) {
             UpdateText();
+        }
+
+        private static bool FileInFolder(string folderPath, string filePath) {
+            return !Path.GetRelativePath(Path.GetFullPath(folderPath), Path.GetFullPath(filePath))
+                .StartsWith(".." + Path.DirectorySeparatorChar);
         }
     }
 }
